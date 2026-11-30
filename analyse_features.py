@@ -29,6 +29,10 @@ Steps (everything is written to OUT_DIR):
                                  window index and laser energy / temperature
        05_rho_dotplot.png        sorted rho with CI (representatives)
        06_scatter_top.png        scatter grid of the top features
+     (FORCE_CANDIDATES, default laser energy and temperature, are never clustered:
+      each is its own representative and competes on equal terms in steps 3 and 5;
+      cv_results.csv also has 'baseline+top1' = metadata + position + the one best
+      extra feature, to show directly whether any feature adds beyond them.)
   4. Physics baseline (optional, PHYSICS_COLUMNS): target_d against the
      1D neutral-loss and 2D dissociation estimates.    04b_physics_check.png
   5. ML that survives n ~ 20 (honest cross-validation only)
@@ -90,6 +94,12 @@ RUN_COL = 'run_id'
 POS_COL = 'window_idx'           # position of the window within its run (depth/time proxy)
 METADATA_COLS = ['laser_energy_pJ', 'temperature_K']
 CONTROL_COLS = ['window_idx'] + METADATA_COLS   # controlled for in partial correlations
+# Columns that are NEVER clustered with other features. Each one is its own cluster and
+# its own representative, so it competes in screening, stability selection, PLS and the
+# ML models on equal terms with the feature clusters (otherwise a drifting metadata
+# column is absorbed into the big drift cluster and represented by some other feature).
+# Add POS_COL here too if you want window position as a candidate as well.
+FORCE_CANDIDATES = list(METADATA_COLS)
 
 MAX_NAN_FRAC = 0.2               # drop feature columns with more NaN than this
 N_CLUSTERS = 15                  # representatives = clusters
@@ -119,7 +129,8 @@ ID_COLS = {RUN_COL, POS_COL, 'ion_min', 'ion_max', 'ion_lo', 'ion_hi'}
 WEIGHT_COLS = {'n_ions', 'n_pairs_total'}      # kept in the CSV, never used as features
 _RAW_SUFFIXES = ('__n_in_band', '__n_bg_expected', '__n_excess', '__A_best', '__A_low',
                  '__A_high', '__n_true_events', '__n_true_events_low',
-                 '__n_true_events_high', '__unr_n_in_band', '__unr_n_excess')
+                 '__n_true_events_high', '__unr_n_in_band', '__unr_n_excess',
+                 '__n_in_band_legacy')
 _RAW_PREFIXES = ('O_ij__', 'E_ij__', 'Z_ij__', 'peak_', 'tail_hi_excess_', 'tail_hi_',
                  'tail_lo_')
 
@@ -135,7 +146,7 @@ def is_raw_count(key):
 
 
 FAMILY_RULES = [
-    ('metadata', lambda c: c in METADATA_COLS),
+    ('metadata', lambda c: c in METADATA_COLS or c in FORCE_CANDIDATES),
     ('pair_correlation', lambda c: re.match(r'^(O_ij|E_ij|O_over_E|Z_ij)__', c)),
     ('neutral_loss', lambda c: c.startswith(('nl_', 'd2d_'))),
     ('peak_tails', lambda c: re.match(r'^(peak_|tail_)', c)),
@@ -282,7 +293,8 @@ def select_features(df):
     dropped = {'id/target/weight': 0, 'raw count': 0, 'non-numeric': 0,
                'too many NaN': 0, 'constant': 0}
     for c in df.columns:
-        if c in ID_COLS or c in WEIGHT_COLS or c.startswith('target_'):
+        if (c in ID_COLS and c not in FORCE_CANDIDATES) or c in WEIGHT_COLS \
+                or c.startswith('target_'):
             dropped['id/target/weight'] += 1
             continue
         if is_raw_count(c):
@@ -727,6 +739,33 @@ def step5(df, X, y, tab, fam, out, rng, qc):
 
     models = {k: wrap(k, v) for k, v in models.items()}
 
+    # Does any ordinary feature add something BEYOND energy / temperature / position?
+    # Fit the baseline (metadata + position) on the training windows, pick the single
+    # non-forced feature that best explains its residual (inside the fold), refit.
+    base_idx = np.concatenate([meta_idx, pos_idx]).astype(int)
+    feat_idx = np.array([i for i, c in enumerate(ml_cols) if c not in FORCE_CANDIDATES], dtype=int)
+    if len(base_idx) and len(feat_idx):
+        def baseline_plus_top1(Xtr, ytr, Xte):
+            m0 = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 3, 20)))
+            m0.fit(Xtr[:, base_idx], ytr)
+            resid = ytr - m0.predict(Xtr[:, base_idx])
+            # partial correlation: remove the baseline's linear part from every feature too,
+            # otherwise a feature that merely tracks the baseline's drift is mis-ranked
+            Qb, _ = np.linalg.qr(np.column_stack([np.ones(len(ytr)), Xtr[:, base_idx]]))
+            Fz = Xtr[:, feat_idx]
+            Fr = Fz - Qb @ (Qb.T @ Fz)
+            r = np.nan_to_num(np.abs(spearman_vec(Fr, resid)))
+            cols = np.concatenate([base_idx, [feat_idx[int(np.argmax(r))]]])
+            m = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 3, 20)))
+            m.fit(Xtr[:, cols], ytr)
+            return m.predict(Xte[:, cols])
+        def baseline_all(Xtr, ytr, Xte):
+            m = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 3, 20)))
+            m.fit(Xtr[:, base_idx], ytr)
+            return m.predict(Xte[:, base_idx])
+        models['baseline_all'] = baseline_all
+        models['baseline+top1'] = baseline_plus_top1
+
     rows, oofs = [], {}
     for name, fn in models.items():
         pred = oof_predict(fn, Xfull, y, splits)
@@ -765,7 +804,8 @@ def step5(df, X, y, tab, fam, out, rng, qc):
     say("  cross-validated results (out-of-fold):")
     say(res.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     base = res.loc[res.model == 'mean', 'cv_r2'].iloc[0]
-    cand = res[~res.model.isin(['mean', 'metadata_only', 'position_only'])]
+    cand = res[~res.model.isin(['mean', 'metadata_only', 'position_only', 'baseline_all',
+                                  'baseline+top1'])]
     best = cand.loc[cand.cv_r2.idxmax()] if cand.cv_r2.notna().any() else None
 
     # --- stability selection (lasso path on random subsamples)
@@ -994,6 +1034,19 @@ def verdict(s1, ml, summ):
                     refs[nm] = float(v.iloc[0])
             ref_name = max(refs, key=refs.get)
             ref = refs[ref_name]
+            bp = res.loc[res.model == 'baseline+top1']
+            ba = res.loc[res.model == 'baseline_all', 'cv_r2']
+            if len(ba) and np.isfinite(ba.iloc[0]) and ba.iloc[0] > ref:
+                ref_name, ref = 'baseline_all', float(ba.iloc[0])
+            if len(bp) and np.isfinite(bp.cv_r2.iloc[0]) and ref_name != 'mean':
+                gain = float(bp.cv_r2.iloc[0]) - ref
+                say(f"  beyond energy/temperature/position: best baseline ({ref_name}) CV R2 = "
+                    f"{ref:.2f}; baseline + one extra feature (chosen inside each fold) = "
+                    f"{bp.cv_r2.iloc[0]:.2f}  (gain {gain:+.2f}).")
+                say("  -> " + ("an ordinary feature adds predictive information beyond the baseline "
+                               "(check which one in the partial-rho column and stability table)."
+                               if gain > 0.05 else
+                               "no ordinary feature improves on the baseline in cross-validation."))
             say(f"  baselines (CV R2): " + ", ".join(f"{k} {v:.2f}" for k, v in refs.items()))
             if ref_name != 'mean' and ref > 0.1:
                 say(f"  note: {ref_name.replace('_', ' ')} alone gives CV R2 = {ref:.2f}; "
@@ -1046,15 +1099,37 @@ def main(argv):
     if X.shape[1] == 0:
         sys.exit("no usable feature columns")
     fam = {c: family_of(c) for c in X.columns}
-    lab, reps, link, C = cluster_features(X, N_CLUSTERS)
-    plot_heatmap(X, lab, reps, link, C, fam, OUT_DIR)
+    forced = [c for c in FORCE_CANDIDATES if c in X.columns]
+    missing = [c for c in FORCE_CANDIDATES if c not in X.columns]
+    if missing:
+        say(f"  note: forced candidate(s) {missing} not used (missing, constant or too many NaN)")
+    rest = [c for c in X.columns if c not in forced]
+    colidx = {c: i for i, c in enumerate(X.columns)}
+    lab = np.zeros(X.shape[1], dtype=int)
+    reps_l = []
+    if rest:
+        lab_r, reps_r, link, C = cluster_features(X[rest], N_CLUSTERS)
+        for j, c in enumerate(rest):
+            lab[colidx[c]] = lab_r[j]
+        reps_l = [colidx[rest[r]] for r in reps_r]
+        plot_heatmap(X[rest], lab_r, reps_r, link, C, fam, OUT_DIR)
+        nxt = int(lab_r.max()) + 1
+    else:
+        nxt = 1
+    for k, c in enumerate(forced):
+        lab[colidx[c]] = nxt + k
+        reps_l.append(colidx[c])
+    reps = np.array(sorted(reps_l))
+    if forced:
+        say(f"  forced candidates (own cluster, always representatives): {forced}")
     pd.DataFrame({'feature': X.columns, 'family': [fam[c] for c in X.columns],
                   'cluster': lab, 'is_representative': [i in set(reps.tolist())
                                                         for i in range(X.shape[1])]}
                  ).to_csv(os.path.join(OUT_DIR, 'features_kept.csv'), index=False)
     fc = pd.Series(fam).value_counts()
     say("  families: " + ", ".join(f"{k} {v}" for k, v in fc.items()))
-    say(f"  {len(reps)} clusters -> {len(reps)} representatives")
+    say(f"  {len(reps)} representatives ({len(reps) - len(forced)} feature clusters + "
+        f"{len(forced)} forced candidate(s))")
     leak = [c for c in X.columns if re.search(r'(^|__)O_over_Si|N_O|N_Si', c)]
     if leak:
         say(f"  !! possible label leakage (O/Si-type columns): {leak}")
