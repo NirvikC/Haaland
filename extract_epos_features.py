@@ -272,21 +272,21 @@ DROP_RAW_COUNTS = True   # True: omit raw count columns (keep per-ion / per-pair
 # WINDOW_METADATA[(run_id, window_idx)]. Missing values become NaN.
 METADATA_COLUMNS = ['laser_energy_pJ', 'temperature_K']
 RUN_METADATA = {
-    'run1': {'laser_energy_pJ': 50, 'temperature_K': 50},
+    'run1': { 'temperature_K': 50},
 }
 WINDOW_METADATA = {
-    ('run1', 1): {'laser_energy_pJ': 65},   # optional per-window override
-    ('run1', 2): {'laser_energy_pJ': 65}, 
-    ('run1', 3): {'laser_energy_pJ': 85}, 
- ('run1', 4): {'laser_energy_pJ': 85}, 
+    ('run1', 0): {'laser_energy_pJ': 65},   # optional per-window override
+    ('run1', 1): {'laser_energy_pJ': 65}, 
+    ('run1', 2): {'laser_energy_pJ': 85}, 
+ ('run1', 3): {'laser_energy_pJ': 85}, 
+ ('run1', 4): {'laser_energy_pJ': 110}, 
  ('run1', 5): {'laser_energy_pJ': 110}, 
- ('run1', 6): {'laser_energy_pJ': 110}, 
+ ('run1', 6): {'laser_energy_pJ': 150}, 
  ('run1', 7): {'laser_energy_pJ': 150}, 
- ('run1', 8): {'laser_energy_pJ': 150}, 
+ ('run1', 8): {'laser_energy_pJ': 180}, 
  ('run1', 9): {'laser_energy_pJ': 180}, 
- ('run1', 10): {'laser_energy_pJ': 180}, 
-('run1', 11): {'laser_energy_pJ': 230}, 
- ('run1', 12): {'laser_energy_pJ': 230} 
+('run1', 10): {'laser_energy_pJ': 230}, 
+ ('run1', 11): {'laser_energy_pJ': 230} 
 }
 # ---------------------
 
