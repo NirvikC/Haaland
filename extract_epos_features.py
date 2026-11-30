@@ -142,7 +142,9 @@ from correlation_histogram import (
     score_dissociation_candidate,
     background_score,
     estimate_dissociation_occurrence,
+    dissociation_track,
 )
+from scipy.spatial import cKDTree
 
 # ---- EDIT THESE ----
 RUNS = [
@@ -216,10 +218,22 @@ DISSOCIATION_2D_PATHWAYS = [
         (20.0, 14.0, 16.0, 'reaction7'),
         (20.0, 28.0, 16.0, 'reaction8'),
 ]
-D2D_TOLERANCE = 0.5
-D2D_EXCLUDE_RADIUS = 1.0
-D2D_N_SHUFFLES = 5
+D2D_TOLERANCE = 0.5            # half-width (Da) of the tube around the track
+D2D_EXCLUDE_RADIUS = 1.0       # also drop track points this close to the (m1, m2) endpoint
+D2D_N_SHUFFLES = 5             # only used by D2D_METHOD = 'shuffle'
 D2D_SEED = 0
+
+# 2D background. 'boxes' (default): count pairs only on the part of the track whose two
+# coordinates are both OUTSIDE every peak core, and subtract a background measured in
+# copies of the same tube shifted sideways (perpendicular to the track). 'shuffle' is the
+# old whole-track count minus a shuffled-pair background.
+D2D_METHOD = 'boxes'
+D2D_CORE_MARGIN = 0.3          # a peak core = every .rrng range widened by this (Da)
+D2D_BG_OFFSETS = (1.2, 1.8)    # sideways shifts (Da, both sides) of the background tubes;
+                               # need > 2*D2D_TOLERANCE so they do not overlap the signal tube
+D2D_GRID = 0.05                # grid step (Da) used to measure the area of each tube
+D2D_MIN_VISIBLE = 0.10         # below this fraction of the track visible -> no estimate (NaN)
+D2D_CI_SIGMA = 1.64            # A_low / A_high = net -/+ this many sigma (90 % two-sided)
 
 EXCLUDE_PEAK_HALFWIDTH = 0.4   # core of the m1 peak (for the peak-ratio columns)
 DETECTOR_EFFICIENCY = 0.62
@@ -232,6 +246,10 @@ NL_EXCLUDE_HALFWIDTH = 0.6     # removed around each of those masses (they also
 NL_EXTRA_PEAK_MASSES = (17.0,)  # UNRANGED peaks whose tails must be modelled (ranged ones are automatic)
 NL_EXTRA_MASK_INTERVALS = ((25.5, 26.5),)   # unranged bump at ~26 Da to drop from the fit
 NL_RANGE_MARGIN = 0.1          # widen every .rrng range by this much in the fit
+# Extra (unranged) peak cores for the 2D tracks: the unranged peaks / bump already
+# listed for the 1D fit, plus any intervals you add here.
+D2D_EXTRA_CORE_INTERVALS = (tuple((m - 0.3, m + 0.3) for m in NL_EXTRA_PEAK_MASSES)
+                            + tuple(NL_EXTRA_MASK_INTERVALS))
 NL_PROFILE_CI = True           # profile-likelihood A_low / A_high (slower)
 
 # Peaks for the tail/peak-ratio features: (label, centre m/n). The peak
@@ -349,9 +367,110 @@ def _in_any_range(x, ranges):
     return mask
 
 
-def dissociation_2d_features(pulse_w, mn_w, tof_w, mn_sorted, n_ions, n_pairs_total=np.nan):
+def _in_cores(x, cores):
+    m = np.zeros(np.shape(x), dtype=bool)
+    for lo, hi in cores:
+        m |= (x >= lo) & (x <= hi)
+    return m
+
+
+def _tube_count_and_area(pts, mn_i, mn_j, cores, tol, grid):
+    """Pairs and area (Da^2) inside the tube of half-width `tol` around the sample
+    points `pts` (k, 2), counting only places where BOTH coordinates are outside every
+    peak core. Count and area use the same rule, so densities are comparable."""
+    if len(pts) == 0:
+        return 0, 0.0
+    lo = pts.min(axis=0) - tol
+    hi = pts.max(axis=0) + tol
+    tree = cKDTree(pts)
+    sel = (mn_i >= lo[0]) & (mn_i <= hi[0]) & (mn_j >= lo[1]) & (mn_j <= hi[1])
+    xi, xj = mn_i[sel], mn_j[sel]
+    ok = ~(_in_cores(xi, cores) | _in_cores(xj, cores))
+    if ok.any():
+        d, _ = tree.query(np.column_stack([xi[ok], xj[ok]]), distance_upper_bound=tol)
+        n = int(np.isfinite(d).sum())
+    else:
+        n = 0
+    gx = np.arange(lo[0], hi[0] + grid, grid) + grid / 2
+    gy = np.arange(lo[1], hi[1] + grid, grid) + grid / 2
+    GX, GY = np.meshgrid(gx, gy, indexing='ij')
+    G = np.column_stack([GX.ravel(), GY.ravel()])
+    G = G[~(_in_cores(G[:, 0], cores) | _in_cores(G[:, 1], cores))]
+    if len(G):
+        d, _ = tree.query(G, distance_upper_bound=tol)
+        area = float(np.isfinite(d).sum()) * grid * grid
+    else:
+        area = 0.0
+    return n, area
+
+
+def score_2d_track_boxes(mp, m1, m2, mn_i, mn_j, cores, tolerance=0.5,
+                         exclude_radius=1.0, offsets=(1.2, 1.8), grid=0.05,
+                         ci_sigma=1.64):
+    """Two-charged-fragment track count with a local, same-shape background.
+
+    * track = dissociation_track(mp, m1, m2) sampled uniformly in Vd/V0 (f);
+      only samples whose two coordinates are both outside every peak core (and
+      further than `exclude_radius` from the (m1, m2) endpoint) are used, so the
+      peak spots and their tails cannot contribute;
+    * signal  = pairs within `tolerance` of that visible part of the track;
+    * background = the same tube shifted sideways (along the local normal) by
+      +/- each offset, counted with the same rule; density = total pairs / total
+      area of the background tubes, times the area of the signal tube;
+    * the scatter between the background tubes (bg_chi2_red) inflates the error
+      when the neighbourhood is not flat (a hot spot next to the track).
+    Returns a dict (all NaN where nothing can be measured)."""
+    nan = float('nan')
+    out = {'n_sig': nan, 'area_sig': nan, 'n_bg': nan, 'n_net': nan, 'sigma': nan,
+           'bg_chi2_red': nan, 'visible_fraction': 0.0, 'n_boxes': 0, 'n_legacy': nan}
+    a, b = dissociation_track(mp, m1, m2, n_points=2000)
+    pts_all = np.column_stack([a, b])
+    keep = ~(_in_cores(a, cores) | _in_cores(b, cores))
+    keep &= np.hypot(a - m1, b - m2) >= exclude_radius
+    out['visible_fraction'] = float(keep.mean())
+    if keep.sum() < 5 or len(mn_i) == 0:
+        return out
+    mn_i = np.asarray(mn_i, dtype=np.float64)
+    mn_j = np.asarray(mn_j, dtype=np.float64)
+    pts = pts_all[keep]
+    n_sig, area_sig = _tube_count_and_area(pts, mn_i, mn_j, cores, tolerance, grid)
+    out['n_sig'], out['area_sig'] = float(n_sig), area_sig
+
+    t = np.gradient(pts_all, axis=0)
+    t /= np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-12)[:, None]
+    nrm = np.column_stack([-t[:, 1], t[:, 0]])[keep]
+    N, A = [], []
+    for off in offsets:
+        for sgn in (-1.0, 1.0):
+            n_k, a_k = _tube_count_and_area(pts + sgn * off * nrm, mn_i, mn_j,
+                                            cores, tolerance, grid)
+            if a_k >= 0.25 * area_sig and area_sig > 0:    # box mostly hidden by cores: skip
+                N.append(n_k)
+                A.append(a_k)
+    out['n_boxes'] = len(N)
+    if not N or area_sig <= 0:
+        return out
+    N, A = np.array(N, dtype=float), np.array(A, dtype=float)
+    dens = N.sum() / A.sum()
+    n_bg = dens * area_sig
+    var_bg = (area_sig / A.sum()) ** 2 * N.sum()
+    if len(N) > 1 and dens > 0:
+        chi2 = float(np.sum((N - A * dens) ** 2 / (A * dens)) / (len(N) - 1))
+    else:
+        chi2 = nan
+    infl = np.sqrt(max(1.0, chi2)) if np.isfinite(chi2) else 1.0
+    out.update(n_bg=float(n_bg), n_net=float(n_sig - n_bg),
+               sigma=float(np.sqrt(max(n_sig, 1.0) + var_bg) * infl),
+               bg_chi2_red=chi2)
+    return out
+
+
+def dissociation_2d_features(pulse_w, mn_w, tof_w, mn_sorted, n_ions, n_pairs_total=np.nan,
+                             ranges=()):
     """2D two-charged-ion dissociation track features using column names
-    parallel to the 1D neutral-loss features (prefixed with `d2d_<label>__`)."""
+    parallel to the 1D neutral-loss features (prefixed with `d2d_<label>__`).
+    D2D_METHOD = 'boxes': peak cores excluded + same-shape side-box background
+    (see score_2d_track_boxes). 'shuffle': old whole-track count minus shuffled pairs."""
     feats = {}
     if not DISSOCIATION_2D_PATHWAYS:
         return feats
@@ -359,58 +478,96 @@ def dissociation_2d_features(pulse_w, mn_w, tof_w, mn_sorted, n_ions, n_pairs_to
     mn_i, mn_j, _, _ = build_pair_stream_fast(pulse_w, mn_w, tof_w)
     total_evap = n_ions / DETECTOR_EFFICIENCY if DETECTOR_EFFICIENCY else np.nan
     eff2 = DETECTOR_EFFICIENCY ** 2 if DETECTOR_EFFICIENCY else np.nan
+    cores = ([(r['lo'] - D2D_CORE_MARGIN, r['hi'] + D2D_CORE_MARGIN) for r in ranges]
+             + list(D2D_EXTRA_CORE_INTERVALS))
+    rate = lambda n: float(1e6 * n / total_evap) if total_evap else np.nan
 
     for mp, m1, m2, label in DISSOCIATION_2D_PATHWAYS:
         b_lo, b_hi, _ = single_ion_band_bounds(mp, m1, m2)
-        if len(mn_i) > 0:
-            n_raw = float(score_dissociation_candidate(
-                mp, m1, m2, mn_i, mn_j,
-                tolerance=D2D_TOLERANCE,
-                exclude_radius=D2D_EXCLUDE_RADIUS,
-            ))
-            bg_mean, bg_std = background_score(
-                mp, m1, m2, mn_i, mn_j,
-                tolerance=D2D_TOLERANCE,
-                exclude_radius=D2D_EXCLUDE_RADIUS,
-                n_shuffles=D2D_N_SHUFFLES,
-                seed=D2D_SEED,
-            )
-            n_net = max(0.0, n_raw - bg_mean)
-            n_low_obs = max(0.0, n_raw - (bg_mean + bg_std))
-            n_high_obs = max(0.0, n_raw - max(0.0, bg_mean - bg_std))
-            est = estimate_dissociation_occurrence(n_net, DETECTOR_EFFICIENCY, n_ions)
-            n_true = float(est['n_true_dissociation_events'])
-            n_true_lo = float(n_low_obs / eff2) if eff2 else np.nan
-            n_true_hi = float(n_high_obs / eff2) if eff2 else np.nan
-        else:
-            n_raw = bg_mean = bg_std = n_net = n_low_obs = n_high_obs = 0.0
-            n_true = n_true_lo = n_true_hi = 0.0
-
-        rate = lambda n: float(1e6 * n / total_evap) if total_evap else np.nan
         n_peak_m1 = _count(mn_sorted, m1 - EXCLUDE_PEAK_HALFWIDTH,
                            m1 + EXCLUDE_PEAK_HALFWIDTH)
-
         p = f'd2d_{label}'
+        extra = {}
+        if D2D_METHOD == 'boxes':
+            nan = float('nan')
+            if len(mn_i) > 0:
+                st = score_2d_track_boxes(
+                    mp, m1, m2, mn_i, mn_j, cores, tolerance=D2D_TOLERANCE,
+                    exclude_radius=D2D_EXCLUDE_RADIUS, offsets=D2D_BG_OFFSETS,
+                    grid=D2D_GRID, ci_sigma=D2D_CI_SIGMA)
+                legacy = float(score_dissociation_candidate(
+                    mp, m1, m2, mn_i, mn_j, tolerance=D2D_TOLERANCE,
+                    exclude_radius=D2D_EXCLUDE_RADIUS))
+            else:
+                st = {'n_sig': 0.0, 'n_bg': 0.0, 'n_net': 0.0, 'sigma': nan,
+                      'bg_chi2_red': nan, 'visible_fraction': 0.0}
+                legacy = 0.0
+            vf = st['visible_fraction']
+            usable = np.isfinite(st['n_net']) and vf >= D2D_MIN_VISIBLE
+            net = max(0.0, st['n_net']) if usable else nan
+            lo_v = max(0.0, st['n_net'] - D2D_CI_SIGMA * st['sigma']) if usable else nan
+            hi_v = max(0.0, st['n_net'] + D2D_CI_SIGMA * st['sigma']) if usable else nan
+            # visible part -> whole track (breakup position is uniform in Vd/V0)
+            n_raw, bg_mean = st['n_sig'], st['n_bg']
+            n_net_vis = net
+            A_best, A_low, A_high = (v / vf if usable else nan for v in (net, lo_v, hi_v))
+            n_true, n_true_lo, n_true_hi = (v / eff2 if usable and eff2 else nan
+                                            for v in (A_best, A_low, A_high))
+            extra = {
+                f'{p}__visible_fraction': vf,
+                f'{p}__chi2_red': st['bg_chi2_red'],
+                f'{p}__signif_sigma': (st['n_net'] / st['sigma']
+                                       if usable and st['sigma'] > 0 else nan),
+                f'{p}__n_in_band_legacy': legacy,
+                f'{p}__fit_ok': (float(np.isfinite(st['bg_chi2_red'])
+                                       and st['bg_chi2_red'] <= 3.0) if usable else nan),
+            }
+            n_net = n_net_vis
+        else:    # old behaviour
+            if len(mn_i) > 0:
+                n_raw = float(score_dissociation_candidate(
+                    mp, m1, m2, mn_i, mn_j, tolerance=D2D_TOLERANCE,
+                    exclude_radius=D2D_EXCLUDE_RADIUS))
+                bg_mean, bg_std = background_score(
+                    mp, m1, m2, mn_i, mn_j, tolerance=D2D_TOLERANCE,
+                    exclude_radius=D2D_EXCLUDE_RADIUS, n_shuffles=D2D_N_SHUFFLES,
+                    seed=D2D_SEED)
+                n_net = max(0.0, n_raw - bg_mean)
+                A_best = n_net
+                A_low = max(0.0, n_raw - (bg_mean + bg_std))
+                A_high = max(0.0, n_raw - max(0.0, bg_mean - bg_std))
+                est = estimate_dissociation_occurrence(n_net, DETECTOR_EFFICIENCY, n_ions)
+                n_true = float(est['n_true_dissociation_events'])
+                n_true_lo = float(A_low / eff2) if eff2 else np.nan
+                n_true_hi = float(A_high / eff2) if eff2 else np.nan
+            else:
+                n_raw = bg_mean = n_net = A_best = A_low = A_high = 0.0
+                n_true = n_true_lo = n_true_hi = 0.0
+            extra = {f'{p}__visible_fraction': np.nan, f'{p}__chi2_red': np.nan,
+                     f'{p}__signif_sigma': np.nan, f'{p}__n_in_band_legacy': n_raw,
+                     f'{p}__fit_ok': np.nan}
+
         feats[f'{p}__band_lo'] = b_lo
         feats[f'{p}__band_hi'] = b_hi
-        feats[f'{p}__n_in_band'] = n_raw
+        feats[f'{p}__n_in_band'] = float(n_raw)
         feats[f'{p}__n_bg_expected'] = float(bg_mean)
         feats[f'{p}__n_excess'] = float(n_net)
-        feats[f'{p}__A_best'] = float(n_net)
-        feats[f'{p}__A_low'] = float(n_low_obs)
-        feats[f'{p}__A_high'] = float(n_high_obs)
-        feats[f'{p}__n_true_events'] = n_true
-        feats[f'{p}__n_true_events_low'] = n_true_lo
-        feats[f'{p}__n_true_events_high'] = n_true_hi
+        feats[f'{p}__A_best'] = float(A_best)
+        feats[f'{p}__A_low'] = float(A_low)
+        feats[f'{p}__A_high'] = float(A_high)
+        feats[f'{p}__n_true_events'] = float(n_true)
+        feats[f'{p}__n_true_events_low'] = float(n_true_lo)
+        feats[f'{p}__n_true_events_high'] = float(n_true_hi)
         feats[f'{p}__rate_ppm'] = rate(n_true)
         feats[f'{p}__rate_ppm_low'] = rate(n_true_lo)
         feats[f'{p}__rate_ppm_high'] = rate(n_true_hi)
-        feats[f'{p}__visible_fraction'] = np.nan
-        feats[f'{p}__chi2_red'] = np.nan
         feats[f'{p}__chi2_red_null'] = np.nan
         feats[f'{p}__delta_dev'] = np.nan
-        feats[f'{p}__n_variants'] = float(D2D_N_SHUFFLES)
-        feats[f'{p}__excess_over_peak'] = n_net / n_peak_m1 if n_peak_m1 > 0 else np.nan
+        feats[f'{p}__n_variants'] = float(len(D2D_BG_OFFSETS) * 2
+                                          if D2D_METHOD == 'boxes' else D2D_N_SHUFFLES)
+        feats[f'{p}__excess_over_peak'] = (A_best / n_peak_m1
+                                           if n_peak_m1 > 0 and np.isfinite(A_best) else np.nan)
+        feats.update(extra)
         for nm in ('n_in_band', 'n_bg_expected', 'n_excess'):
             feats[f'{p}__{nm}__per_ion'] = feats[f'{p}__{nm}'] / n_ions if n_ions else np.nan
             feats[f'{p}__{nm}__per_pair'] = (
@@ -598,8 +755,9 @@ def composition_features(mn, codes, code_names, ranges):
 
 _RAW_SUFFIXES = ('__n_in_band', '__n_bg_expected', '__n_excess', '__A_best', '__A_low',
                  '__A_high', '__n_true_events', '__n_true_events_low',
-                 '__n_true_events_high', '__unr_n_in_band', '__unr_n_excess')
-_RAW_PREFIXES = ('O_ij__', 'E_ij__', 'Z_ij__', 'peak_', 'tail_hi_excess_', 'tail_hi_',
+                 '__n_true_events_high', '__unr_n_in_band', '__unr_n_excess',
+                 '__n_in_band_legacy')
+_RAW_PREFIXES = ('O_ij__', 'E_ij__', 'peak_', 'tail_hi_excess_', 'tail_hi_',
                  'tail_lo_')
 
 
@@ -692,6 +850,7 @@ def window_features(ion_min, ion_max, data, mn, pulse_number, codes, code_names,
         np.sort(np.asarray(mn[sl], dtype=np.float64)),
         len(mn[sl]),
         n_pairs_total=corr_feats.get('n_pairs_total', np.nan),
+        ranges=ranges,
     ))
     feats.update(species_ratio_features(codes[sl], code_names))
     feats.update(composition_features(mn[sl], codes[sl], code_names, ranges))
