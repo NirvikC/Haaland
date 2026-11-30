@@ -54,6 +54,10 @@ Steps (everything is written to OUT_DIR):
        feature_summary.csv       everything per feature + a vote count
        summary.txt               plain-language summary of all of the above
 
+USE_POSITION = False (default): the window index is never a feature, control, baseline
+or trend test; only the row order is used, to keep neighbouring windows out of the CV
+training set (CV_GAP).
+
 Read the results as: a feature matters only if it is picked by SEVERAL
 independent criteria (family-wise p, partial correlation, stability, VIP) and
 the CV R2 of the model using it beats both the mean baseline and the
@@ -92,14 +96,19 @@ TARGET = 'target_d'              # or 'target_d_bgcorr'
 STDERR = 'target_d_stderr'
 RUN_COL = 'run_id'
 POS_COL = 'window_idx'           # position of the window within its run (depth/time proxy)
+USE_POSITION = False             # False: the window index is NOT used as a feature, control,
+                                 # baseline or trend test anywhere. It only fixes the ORDER of
+                                 # the windows (needed to keep neighbouring windows out of the
+                                 # training set in the leave-one-window-out CV; set CV_GAP = 0
+                                 # to switch that off too).
 METADATA_COLS = ['laser_energy_pJ', 'temperature_K']
-CONTROL_COLS = ['window_idx'] + METADATA_COLS   # controlled for in partial correlations
+CONTROL_COLS = (([POS_COL] if USE_POSITION else []) + METADATA_COLS)   # controlled for in partial correlations
 # Columns that are NEVER clustered with other features. Each one is its own cluster and
 # its own representative, so it competes in screening, stability selection, PLS and the
 # ML models on equal terms with the feature clusters (otherwise a drifting metadata
 # column is absorbed into the big drift cluster and represented by some other feature).
 # Add POS_COL here too if you want window position as a candidate as well.
-FORCE_CANDIDATES = list(METADATA_COLS)
+FORCE_CANDIDATES = [c for c in METADATA_COLS if USE_POSITION or c != POS_COL]
 
 MAX_NAN_FRAC = 0.2               # drop feature columns with more NaN than this
 N_CLUSTERS = 15                  # representatives = clusters
@@ -224,7 +233,8 @@ def step1(df, out):
         say(f"  !! {int((~ok).sum())} window(s) without a valid {STDERR}; excluded from step 1")
     d = df[ok]
     y, se = y[ok], se[ok]
-    pos = d[POS_COL].to_numpy(float)
+    # x-axis = order of the window inside its run (the window id itself is not used)
+    pos = d.groupby(RUN_COL).cumcount().to_numpy(float)
     runs = d[RUN_COL].astype(str).to_numpy()
     w = 1.0 / se ** 2
     mu = float(np.sum(w * y) / np.sum(w))
@@ -252,9 +262,13 @@ def step1(df, out):
         say(f"    between-run Q = {Qb:.1f} on {len(uniq) - 1} dof, "
             f"p = {pfmt(stats.chi2.sf(Qb, len(uniq) - 1))}")
     # trend with window position (drift): Spearman, overall and within runs
-    rho_t, p_t = stats.spearmanr(pos, y) if len(y) > 3 else (np.nan, np.nan)
-    say(f"  trend of {TARGET} with {POS_COL}: Spearman rho = {rho_t:+.2f} (p = {p_t:.3g})"
-        + ("   <-- drift: expect many features to correlate through it" if p_t < 0.05 else ""))
+    if USE_POSITION:
+        rho_t, p_t = stats.spearmanr(pos, y) if len(y) > 3 else (np.nan, np.nan)
+        say(f"  trend of {TARGET} with {POS_COL}: Spearman rho = {rho_t:+.2f} (p = {p_t:.3g})"
+            + ("   <-- drift: expect many features to correlate through it" if p_t < 0.05 else ""))
+    else:
+        rho_t, p_t = np.nan, np.nan
+        say("  (trend test with window index skipped: USE_POSITION = False)")
     if p_het > 0.05:
         verdict = ("The spread between windows is consistent with the error bars: "
                    "there is little real window-to-window variation to explain.")
@@ -279,7 +293,7 @@ def step1(df, out):
     ax[1].axhline(0, color='k', lw=0.8)
     ax[1].axhspan(-1, 1, color='gray', alpha=0.2)
     ax[1].set_ylabel('(d - mean) / stderr')
-    ax[1].set_xlabel(POS_COL)
+    ax[1].set_xlabel('window order in run (index not used in any calculation)')
     plt.tight_layout()
     plt.savefig(os.path.join(out, '01_target_vs_window.png'), dpi=150)
     plt.close(fig)
@@ -509,7 +523,7 @@ def step3(df, X, y, lab, reps, fam, out, rng, quick_counts):
     uniq = list(dict.fromkeys(runs))
     color_vals, cb_label, cmap_c = None, None, None
     if len(uniq) == 1:
-        for cand in METADATA_COLS + [POS_COL]:
+        for cand in METADATA_COLS + ([POS_COL] if USE_POSITION else []):
             if cand in df.columns and pd.to_numeric(df[cand], errors='coerce').nunique() > 1:
                 color_vals = pd.to_numeric(df[cand], errors='coerce').to_numpy(float)
                 cb_label, cmap_c = cand, 'viridis'
@@ -709,7 +723,7 @@ def step5(df, X, y, tab, fam, out, rng, qc):
         ml_cols = [c for c in names if c in set(ml_cols)]
     Xm = X[ml_cols].to_numpy(float)
     runs = df[RUN_COL].astype(str).to_numpy()
-    pos = df[POS_COL].to_numpy(float)
+    pos = df.groupby(RUN_COL).cumcount().to_numpy(float)   # ORDER only (CV buffer), never a feature
     k_top = TOP_K or max(1, n // 5)
     splits, cv_name = make_splits(runs, pos, CV_GAP)
     say(f"  ML on {len(ml_cols)} features ({ML_FEATURES}), n = {n}, CV = {cv_name}, "
@@ -719,7 +733,7 @@ def step5(df, X, y, tab, fam, out, rng, qc):
     meta = [c for c in METADATA_COLS if c in df.columns
             and pd.to_numeric(df[c], errors='coerce').notna().all()
             and pd.to_numeric(df[c], errors='coerce').nunique() > 1]
-    pos_ok = pd.Series(pos).nunique() > 1
+    pos_ok = bool(USE_POSITION) and pd.Series(pos).nunique() > 1
     extra = [pd.to_numeric(df[c], errors='coerce').to_numpy(float) for c in meta]
     if pos_ok:
         extra.append(pos)
@@ -763,7 +777,8 @@ def step5(df, X, y, tab, fam, out, rng, qc):
             m = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 3, 20)))
             m.fit(Xtr[:, base_idx], ytr)
             return m.predict(Xte[:, base_idx])
-        models['baseline_all'] = baseline_all
+        if len(pos_idx):          # without position it would equal metadata_only
+            models['baseline_all'] = baseline_all
         models['baseline+top1'] = baseline_plus_top1
 
     rows, oofs = [], {}
@@ -947,7 +962,10 @@ def step5(df, X, y, tab, fam, out, rng, qc):
     if best is not None:
         fig, ax = plt.subplots(figsize=(5, 4.6))
         pr = oofs[best.model]
-        ax.scatter(y, pr, c=pos, cmap='viridis', s=30)
+        if len(meta):
+            ax.scatter(y, pr, c=pd.to_numeric(df[meta[0]]).to_numpy(float), cmap='viridis', s=30)
+        else:
+            ax.scatter(y, pr, s=30)
         lim = [min(y.min(), np.nanmin(pr)), max(y.max(), np.nanmax(pr))]
         ax.plot(lim, lim, 'k--', lw=0.8)
         ax.set_xlabel(f'observed {TARGET}')
@@ -1103,6 +1121,8 @@ def main(argv):
     missing = [c for c in FORCE_CANDIDATES if c not in X.columns]
     if missing:
         say(f"  note: forced candidate(s) {missing} not used (missing, constant or too many NaN)")
+    if not USE_POSITION:
+        say(f"  window index '{POS_COL}' is not used as a feature, control or baseline")
     rest = [c for c in X.columns if c not in forced]
     colidx = {c: i for i, c in enumerate(X.columns)}
     lab = np.zeros(X.shape[1], dtype=int)
