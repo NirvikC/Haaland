@@ -82,7 +82,7 @@ from sklearn.preprocessing import StandardScaler
 
 # ======================= CONFIG =======================
 CSV_PATH = 'window_features.csv'
-OUT_DIR = '.'
+OUT_DIR = 'SiO2'
 
 TARGET = 'target_d'              # or 'target_d_bgcorr'
 STDERR = 'target_d_stderr'
